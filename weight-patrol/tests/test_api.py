@@ -97,3 +97,76 @@ def test_pending_response_when_volatile(client, monkeypatch):
     assert body["status"] == "pending"
     assert "待核" in body["note"]
     assert body["last_mismatch"].startswith("快照指纹不一致")
+
+
+def test_load_status_missing_state_returns_503(client, monkeypatch, tmp_path):
+    c, _ = client
+    monkeypatch.setattr(api, "PID_DIR", str(tmp_path))
+    monkeypatch.setattr(api, "LOAD_STATE_FILE", str(tmp_path / "load-state.json"))
+    resp = c.get("/control/load-status")
+    assert resp.status_code == 503
+
+
+def test_load_status_reports_cooldown(client, monkeypatch, tmp_path):
+    import json
+    import time
+
+    c, _ = client
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    state_file = pids / "load-state.json"
+    retry_at = time.time() + 12.5
+    state_file.write_text(json.dumps({
+        "generated_at": time.time(),
+        "max_loads": 3, "window_s": 30.0, "weight_path": "/data/weights/model.bin",
+        "roles": {
+            "reader": {"pid": 741, "state": "running", "cooled": False,
+                       "retry_at": None, "attempts_in_window": 1,
+                       "max_loads": 3, "window_s": 30.0, "weight_inode": 101,
+                       "cooldown_fid_inode": None, "load_failures": 0,
+                       "last_exit_code": None, "last_error": None},
+            "restarted": {"pid": None, "state": "cooling", "cooled": True,
+                          "retry_at": retry_at, "attempts_in_window": 3,
+                          "max_loads": 3, "window_s": 30.0, "weight_inode": 202,
+                          "cooldown_fid_inode": 202, "load_failures": 3,
+                          "last_exit_code": 2, "last_error": "装载失败"},
+        },
+    }))
+    monkeypatch.setattr(api, "PID_DIR", str(pids))
+    monkeypatch.setattr(api, "LOAD_STATE_FILE", str(state_file))
+    body = c.get("/control/load-status").json()
+    assert body["cooled_roles"] == ["restarted"]
+    assert body["roles"]["reader"]["cooled"] is False
+    r = body["roles"]["restarted"]
+    assert r["state"] == "cooling"
+    assert 0 < r["cooldown_remaining_s"] <= 12.5
+    assert r["cooldown_remaining_ms"] == int(r["cooldown_remaining_s"] * 1000) or \
+        abs(r["cooldown_remaining_ms"] - r["cooldown_remaining_s"] * 1000) < 1000
+    assert r["attempts_in_window"] == 3
+    assert r["last_exit_code"] == 2
+
+
+def test_swap_weight_empty_and_size(client, monkeypatch, tmp_path):
+    c, weight = client
+    monkeypatch.setattr(api, "WEIGHT_PATH", weight)
+    before = os.stat(weight).st_ino
+    empty = c.post("/control/swap-weight", params={"empty": True}).json()
+    assert empty["empty"] is True and empty["size_bytes"] == 0
+    assert empty["inode"] != before
+    assert os.path.getsize(weight) == 0
+
+    good = c.post("/control/swap-weight", params={"size_mb": 2}).json()
+    assert good["size_bytes"] == 2 * 1024 * 1024
+    assert os.path.getsize(weight) == 2 * 1024 * 1024
+    assert good["inode"] == os.stat(weight).st_ino
+
+
+def test_restart_conflict_when_role_not_running(client, monkeypatch, tmp_path):
+    c, _ = client
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    (pids / "restarted.pid").write_text("0")
+    monkeypatch.setattr(api, "PID_DIR", str(pids))
+    resp = c.post("/control/restart")
+    assert resp.status_code == 409
+    assert "冷却" in resp.json()["detail"]

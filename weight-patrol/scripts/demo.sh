@@ -36,4 +36,29 @@ curl -fsS -X POST "$BASE/control/restart" | jqf .
 sleep 2
 curl -fsS "$BASE/inspect" | jqf '{status, processes: [.processes[] | {pid, comm, anonymous_bytes}], totals}'
 
+say "7. 装载限频：原子换入空权重后重启 restarted"
+curl -fsS -X POST "$BASE/control/swap-weight?empty=true" | jqf .
+sleep 0.5
+curl -fsS -X POST "$BASE/control/restart" | jqf .
+# 首次启动已计 1 次；装载失败再计 2 次即满额，进入冷却（30s 窗口）
+sleep 2
+curl -fsS "$BASE/control/load-status" \
+  | jqf '{cooled_roles, roles: (.roles | map_values({state, cooled, cooldown_remaining_ms, attempts_in_window, load_failures, last_exit_code}))}'
+
+say "8. 冷却中：剩余等待时间递减，巡检接口照常可用"
+for _ in 1 2; do
+  curl -fsS "$BASE/control/load-status" \
+    | jqf '{cooled_roles, restarted: (.roles.restarted | {state, cooled, cooldown_remaining_ms, attempts_in_window, load_failures})}'
+  curl -fsS "$BASE/inspect?deadline_ms=800" \
+    | jqf '{status, processes: [.processes[] | {pid, comm, anonymous_bytes}]}'
+  sleep 2
+done
+
+say "9. 原子换入有效权重，冷却角色用新文件额度恢复，其余角色照常"
+curl -fsS -X POST "$BASE/control/swap-weight?size_mb=64" | jqf .
+sleep 2
+curl -fsS "$BASE/control/load-status" \
+  | jqf '{cooled_roles, roles: (.roles | map_values({state, cooled, pid, attempts_in_window, weight_inode}))}'
+curl -fsS "$BASE/inspect" | jqf '{status, processes: [.processes[] | {pid, comm, anonymous_bytes}], totals}'
+
 say "演示完成"

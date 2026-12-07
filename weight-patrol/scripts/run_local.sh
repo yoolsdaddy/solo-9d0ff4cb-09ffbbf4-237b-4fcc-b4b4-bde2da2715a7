@@ -19,7 +19,8 @@ start() {
     echo "已在运行 (supervisor pid=$(cat "$RUN_DIR/supervisor.pid"))"
   else
     WP_WEIGHT_PATH="$DATA_DIR/model.bin" WP_WEIGHT_MB=16 WP_REWRITE_MB=4 \
-    WP_PID_DIR="$PID_DIR" \
+    WP_PID_DIR="$PID_DIR" WP_LOAD_MAX="${WP_LOAD_MAX:-3}" \
+    WP_LOAD_WINDOW_S="${WP_LOAD_WINDOW_S:-30}" \
       "$PY" -m weight_patrol.supervisor >"$LOG_DIR/supervisor.log" 2>&1 &
     echo $! > "$RUN_DIR/supervisor.pid"
   fi
@@ -27,6 +28,7 @@ start() {
     :
   else
     WP_PROC_ROOT=/proc WP_WEIGHT_PATHS="$DATA_DIR/model.bin" \
+    WP_WEIGHT_PATH="$DATA_DIR/model.bin" \
     WP_PID_DIR="$PID_DIR" WP_DEADLINE_MS=1500 WP_EXCLUDE_SELF=1 \
       "$PY" -m uvicorn weight_patrol.api:app --host 127.0.0.1 --port "$PORT" \
       >"$LOG_DIR/api.log" 2>&1 &

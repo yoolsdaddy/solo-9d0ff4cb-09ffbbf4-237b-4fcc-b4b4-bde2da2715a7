@@ -8,19 +8,24 @@
 * ``GET  /processes/{pid}/vmas``  查看某进程命中权重的逐 VMA 明细
 * ``POST /control/churn/on|off``  打开/关闭改写抖动(制造不一致窗口)
 * ``POST /control/rewrite-step``  推进一轮单页改写
-* ``POST /control/restart``       终止并重启 restarted 样例进程
+* ``POST /control/restart``        终止并重启 restarted 样例进程
+* ``GET  /control/load-status``    查询各角色装载限频/冷却状态
+* ``POST /control/swap-weight``    原子换入新的权重文件(可为空文件)
 """
 
 from __future__ import annotations
 
+import json
 import os
 import signal
+import time
 
 from fastapi import FastAPI, HTTPException, Query
 
 from . import procfs
 from .config import Settings, settings as default_settings
 from .procfs import InspectionResult, ProcessReport
+from .weights import write_atomic
 
 app = FastAPI(
     title="weight-patrol",
@@ -149,10 +154,14 @@ def _read_pid(role: str) -> int:
     path = os.path.join(PID_DIR, f"{role}.pid")
     try:
         with open(path) as fh:
-            return int(fh.read().strip())
+            pid = int(fh.read().strip())
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=409,
                             detail=f"样例进程 {role} 不可用: {exc}") from exc
+    if pid <= 0:
+        raise HTTPException(status_code=409,
+                            detail=f"样例进程 {role} 当前未运行(可能处于装载冷却)")
+    return pid
 
 
 def _churn_state() -> str:
@@ -203,7 +212,100 @@ def rewrite_step() -> dict:
 
 @app.post("/control/restart")
 def restart_worker() -> dict:
-    """终止 restarted 样例进程；supervisor 会立即重新拉起它。"""
+    """终止 restarted 样例进程；supervisor 会按装载额度重新拉起它。"""
     info = _send("restarted", signal.SIGTERM)
     info["restarting"] = True
     return info
+
+
+# --------------------------------------------------------------------------
+# 装载限频状态与权重换入
+# --------------------------------------------------------------------------
+
+WEIGHT_PATH = os.environ.get("WP_WEIGHT_PATH", "/data/weights/model.bin")
+LOAD_STATE_FILE = os.path.join(PID_DIR, "load-state.json")
+
+
+def _load_state_raw() -> dict | None:
+    try:
+        with open(LOAD_STATE_FILE) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+@app.get("/control/load-status")
+def load_status() -> dict:
+    """查询各角色是否冷却、剩余等待时间及窗口内已发起的装载次数。"""
+    raw = _load_state_raw()
+    if raw is None:
+        raise HTTPException(status_code=503,
+                            detail=f"装载状态文件 {LOAD_STATE_FILE} 暂不可用")
+    now = time.time()
+    roles = {}
+    for name, st in raw.get("roles", {}).items():
+        cooled = bool(st.get("cooled"))
+        remaining = 0.0
+        retry_at = st.get("retry_at")
+        if cooled and retry_at is not None:
+            remaining = max(0.0, float(retry_at) - now)
+        roles[name] = {
+            "pid": st.get("pid"),
+            "state": "cooling" if cooled else st.get("state", "running"),
+            "cooled": cooled,
+            "cooldown_remaining_s": round(remaining, 3),
+            "cooldown_remaining_ms": int(remaining * 1000),
+            "retry_at_iso": _iso(float(retry_at)) if retry_at else None,
+            "attempts_in_window": st.get("attempts_in_window"),
+            "max_loads": st.get("max_loads"),
+            "window_s": st.get("window_s"),
+            "weight_inode": st.get("weight_inode"),
+            "cooldown_fid_inode": st.get("cooldown_fid_inode"),
+            "load_failures": st.get("load_failures"),
+            "last_exit_code": st.get("last_exit_code"),
+            "last_error": st.get("last_error"),
+        }
+    cool = [n for n, s in roles.items() if s["cooled"]]
+    return {
+        "generated_at": raw.get("generated_at"),
+        "generated_at_iso": (_iso(float(raw["generated_at"]))
+                             if raw.get("generated_at") else None),
+        "weight_path": raw.get("weight_path"),
+        "max_loads": raw.get("max_loads"),
+        "window_s": raw.get("window_s"),
+        "cooled_roles": cool,
+        "roles": roles,
+    }
+
+
+@app.post("/control/swap-weight")
+def swap_weight(size_mb: float | None = Query(default=None, ge=0, le=4096),
+                empty: bool = False) -> dict:
+    """原子换入一个新权重文件(默认同尺寸、内容清空；``empty=true`` 换 0 字节）。
+
+    旧 inode 上仍映射的进程不受影响；正在冷却的角色若检测到新文件可装载，
+    会按新文件的额度立即恢复。
+    """
+    if empty:
+        size_bytes = 0
+    elif size_mb is not None:
+        size_bytes = int(size_mb * 1024 * 1024)
+    else:
+        try:
+            size_bytes = os.stat(WEIGHT_PATH).st_size
+        except OSError as exc:
+            raise HTTPException(status_code=500,
+                                detail=f"无法读取当前权重 {WEIGHT_PATH}: {exc}") from exc
+    try:
+        fid = write_atomic(WEIGHT_PATH, size_bytes)
+    except OSError as exc:
+        raise HTTPException(status_code=500,
+                            detail=f"换入权重失败: {exc}") from exc
+    return {
+        "weight_path": WEIGHT_PATH,
+        "size_bytes": size_bytes,
+        "dev": fid.dev,
+        "inode": fid.inode,
+        "empty": size_bytes == 0,
+        "note": "已原子换入；冷却角色将按新文件额度恢复，运行中角色保持原映射",
+    }

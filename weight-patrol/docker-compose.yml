@@ -18,11 +18,14 @@ services:
       WP_WEIGHT_MB: "64"
       WP_REWRITE_MB: "16"
       WP_PID_DIR: /run/weight-patrol
+      WP_LOAD_MAX: "3"          # 任意 WP_LOAD_WINDOW_S 秒内每角色每文件最多装载次数
+      WP_LOAD_WINDOW_S: "30"
     volumes:
       - wp-data:/data
       - wp-run:/run/weight-patrol
     healthcheck:
-      test: ["CMD-SHELL", "test -f /run/weight-patrol/restarted.pid && test -f /run/weight-patrol/rewriter.state"]
+      # supervisor 始终原子写 load-state.json；不能依赖 *.pid（冷却中会被删除）
+      test: ["CMD-SHELL", "test -f /run/weight-patrol/load-state.json"]
       interval: 2s
       timeout: 2s
       retries: 15
@@ -40,6 +43,7 @@ services:
     environment:
       WP_PROC_ROOT: /proc
       WP_WEIGHT_PATHS: /data/weights/model.bin
+      WP_WEIGHT_PATH: /data/weights/model.bin
       WP_PID_DIR: /run/weight-patrol
       WP_DEADLINE_MS: "1500"
       WP_EXCLUDE_SELF: "1"

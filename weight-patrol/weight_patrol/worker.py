@@ -13,6 +13,9 @@
 * ``SIGUSR1``  rewriter: 打开/关闭持续改写抖动；restarted: 再做一遍全量 COW；
 * ``SIGUSR2``  rewriter: 单轮改写推进；
 * ``SIGTERM``  退出。
+
+装载失败(例如权重文件是 0 字节)时打印原因并以退出码 ``2`` 结束，
+supervisor 据此把这次尝试计为一次失败的装载。
 """
 
 from __future__ import annotations
@@ -42,16 +45,36 @@ def _write_churn_state() -> None:
         pass
 
 
-def _open_weight(path: str, size_mb: int) -> tuple[int, int]:
-    """确保权重文件存在并返回 (fd, 字节数)。"""
+class WeightLoadError(Exception):
+    """权重文件不可装载(空文件、映射失败等)。"""
+
+
+def _open_weight(path: str, size_mb: int, fd: int | None = None) -> tuple[int, int]:
+    """确保权重文件存在并返回 (fd, 字节数)。
+
+    ``fd`` 由 supervisor 预先打开并继承时直接使用该 fd：文件身份在
+    supervisor 侧已固定(按设备号/inode 记账)，子进程装载的必然是同一个
+    文件，不存在"检查后、装载前被原子换入"的错配窗口。
+    """
+    if fd is not None:
+        size = os.fstat(fd).st_size
+        if size <= 0:
+            raise WeightLoadError(f"权重文件 {path} 为空(0 字节)，无法装载")
+        return fd, size
+
     size = size_mb * 1024 * 1024
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
         os.ftruncate(fd, size)
+        os.close(fd)
+        fd = os.open(path, os.O_RDONLY)
     else:
         fd = os.open(path, os.O_RDONLY)
-        size = os.fstat(fd).st_size
+    size = os.fstat(fd).st_size
+    if size <= 0:
+        os.close(fd)
+        raise WeightLoadError(f"权重文件 {path} 为空(0 字节)，无法装载")
     return fd, size
 
 
@@ -62,8 +85,8 @@ def _cow_page(mapping: mmap.mmap, page_index: int) -> None:
     mapping[off] ^= 0x01
 
 
-def run_reader(weight: str, size_mb: int) -> None:
-    fd, size = _open_weight(weight, size_mb)
+def run_reader(weight: str, size_mb: int, inherited_fd: int | None = None) -> None:
+    fd, size = _open_weight(weight, size_mb, inherited_fd)
     mapping = mmap.mmap(fd, size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
     os.close(fd)
     # 触碰一遍：只读访问，页面保持与文件/其他进程共享，不产生匿名页
@@ -75,8 +98,9 @@ def run_reader(weight: str, size_mb: int) -> None:
         time.sleep(0.2)
 
 
-def run_rewriter(weight: str, size_mb: int, rewrite_mb: int) -> None:
-    fd, size = _open_weight(weight, size_mb)
+def run_rewriter(weight: str, size_mb: int, rewrite_mb: int,
+                 inherited_fd: int | None = None) -> None:
+    fd, size = _open_weight(weight, size_mb, inherited_fd)
     mapping = mmap.mmap(fd, size, flags=mmap.MAP_PRIVATE,
                         prot=mmap.PROT_READ | mmap.PROT_WRITE)
     os.close(fd)
@@ -110,8 +134,8 @@ def run_rewriter(weight: str, size_mb: int, rewrite_mb: int) -> None:
             time.sleep(0.05)
 
 
-def run_restarted(weight: str, size_mb: int) -> None:
-    fd, size = _open_weight(weight, size_mb)
+def run_restarted(weight: str, size_mb: int, inherited_fd: int | None = None) -> None:
+    fd, size = _open_weight(weight, size_mb, inherited_fd)
     mapping = mmap.mmap(fd, size, flags=mmap.MAP_PRIVATE,
                         prot=mmap.PROT_READ | mmap.PROT_WRITE)
     os.close(fd)
@@ -136,6 +160,8 @@ def main() -> int:
     parser.add_argument("--weight", default="/data/weights/model.bin")
     parser.add_argument("--size-mb", type=int, default=64)
     parser.add_argument("--rewrite-mb", type=int, default=16)
+    parser.add_argument("--weight-fd", type=int, default=None,
+                        help="由 supervisor 继承的已打开权重 fd；装载失败退出码 2")
     args = parser.parse_args()
 
     def _term(*_args):
@@ -145,24 +171,28 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
 
-    if args.role == "reader":
-        run_reader(args.weight, args.size_mb)
-    elif args.role == "rewriter":
-        def _toggle(*_args):
-            global churn
-            churn = not churn
-            _write_churn_state()
-            print(f"[rewriter] churn={'on' if churn else 'off'}", flush=True)
+    try:
+        if args.role == "reader":
+            run_reader(args.weight, args.size_mb, args.weight_fd)
+        elif args.role == "rewriter":
+            def _toggle(*_args):
+                global churn
+                churn = not churn
+                _write_churn_state()
+                print(f"[rewriter] churn={'on' if churn else 'off'}", flush=True)
 
-        def _step(*_args):
-            global wake
-            wake = True
+            def _step(*_args):
+                global wake
+                wake = True
 
-        signal.signal(signal.SIGUSR1, _toggle)
-        signal.signal(signal.SIGUSR2, _step)
-        run_rewriter(args.weight, args.size_mb, args.rewrite_mb)
-    else:
-        run_restarted(args.weight, args.size_mb)
+            signal.signal(signal.SIGUSR1, _toggle)
+            signal.signal(signal.SIGUSR2, _step)
+            run_rewriter(args.weight, args.size_mb, args.rewrite_mb, args.weight_fd)
+        else:
+            run_restarted(args.weight, args.size_mb, args.weight_fd)
+    except WeightLoadError as exc:
+        print(f"[{args.role}] 装载失败: {exc}", file=sys.stderr, flush=True)
+        return 2
     return 0
 
 
