@@ -1,0 +1,57 @@
+# weight-patrol 巡检栈：
+#   workers —— supervisor 拉起 reader / rewriter / restarted 三个样例推理进程
+#   api     —— FastAPI 巡检服务，与 workers 共用 PID 命名空间以读取其真实内存映射
+#
+# 共享卷：
+#   wp-data  权重文件(/data/weights/model.bin)，多进程映射同一 inode
+#   wp-run   pidfile 与状态文件，供 api 向样例进程发信号
+name: weight-patrol
+
+services:
+  workers:
+    build: .
+    image: weight-patrol:latest
+    container_name: wp-workers
+    command: ["python", "-m", "weight_patrol.supervisor"]
+    environment:
+      WP_WEIGHT_PATH: /data/weights/model.bin
+      WP_WEIGHT_MB: "64"
+      WP_REWRITE_MB: "16"
+      WP_PID_DIR: /run/weight-patrol
+    volumes:
+      - wp-data:/data
+      - wp-run:/run/weight-patrol
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /run/weight-patrol/restarted.pid && test -f /run/weight-patrol/rewriter.state"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+      start_period: 3s
+
+  api:
+    image: weight-patrol:latest
+    container_name: wp-api
+    depends_on:
+      workers:
+        condition: service_healthy
+    pid: "container:wp-workers"   # 关键：与样例进程同一 PID 命名空间
+    ports:
+      - "8080:8080"
+    environment:
+      WP_PROC_ROOT: /proc
+      WP_WEIGHT_PATHS: /data/weights/model.bin
+      WP_PID_DIR: /run/weight-patrol
+      WP_DEADLINE_MS: "1500"
+      WP_EXCLUDE_SELF: "1"
+    volumes:
+      - wp-data:/data
+      - wp-run:/run/weight-patrol
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).status==200 else 1)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  wp-data:
+  wp-run:

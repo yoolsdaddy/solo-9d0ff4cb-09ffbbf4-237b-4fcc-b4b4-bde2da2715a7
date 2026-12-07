@@ -1,0 +1,36 @@
+7f1000000000-7f1000400000 r--p 00000000 08:01 12345  /data/weights/model.bin
+Size:               4096 kB
+KernelPageSize:        4 kB
+MMUPageSize:           4 kB
+Rss:                4096 kB
+Pss:                2048 kB
+Shared_Clean:       3072 kB
+Shared_Dirty:          0 kB
+Private_Clean:       512 kB
+Private_Dirty:       512 kB
+Referenced:         4096 kB
+Anonymous:           512 kB
+AnonHugePages:         0 kB
+Swap:                 64 kB
+SwapPss:              32 kB
+7f1000400000-7f1000500000 rw-p 00000000 00:00 0
+Size:               1024 kB
+Rss:                1024 kB
+Pss:                1024 kB
+Shared_Clean:          0 kB
+Shared_Dirty:          0 kB
+Private_Clean:         0 kB
+Private_Dirty:      1024 kB
+Anonymous:          1024 kB
+AnonHugePages:         0 kB
+Swap:                  0 kB
+7f1000600000-7f1000800000 r--s 00000000 08:01 12345  /data/weights/model.bin
+Size:               2048 kB
+Rss:                2048 kB
+Pss:                  64 kB
+Shared_Clean:       2048 kB
+Private_Clean:         0 kB
+Private_Dirty:         0 kB
+Anonymous:             0 kB
+AnonHugePages:         0 kB
+Swap:                  0 kB
